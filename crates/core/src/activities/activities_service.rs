@@ -4064,6 +4064,57 @@ impl ActivityService {
         Ok(duplicates)
     }
 
+    /// Rows sent with a payee that match, by the key they would have without
+    /// it, an activity stored before its source sent payees, by row position.
+    /// Such an activity keyed its description or notes alone, as the row's
+    /// exact key would without its payee, so any source counts, as it does
+    /// for exact keys. Stored rows in `claimed` are skipped, and each stored
+    /// row absorbs at most one row, the first in file order.
+    fn find_duplicates_stored_before_payees<'a>(
+        &self,
+        rows: impl Iterator<Item = (usize, &'a ActivityImport, Option<&'a str>)>,
+        claimed: &HashSet<String>,
+    ) -> Result<HashMap<usize, String>> {
+        let mut lookups = Vec::new();
+        for (position, activity, _) in rows {
+            let Some(account_id) = activity.account_id.as_deref() else {
+                continue;
+            };
+            let sent_payee = matches!(
+                idempotency_text(
+                    activity.payee.as_deref(),
+                    activity.description.as_deref(),
+                    activity.comment.as_deref(),
+                ),
+                IdempotencyText::Payee { .. }
+            );
+            if !sent_payee {
+                continue;
+            }
+            let mut without_payee = activity.clone();
+            without_payee.payee = None;
+            if let Some(key) = Self::build_import_idempotency_key(&without_payee, account_id) {
+                lookups.push((position, key));
+            }
+        }
+        if lookups.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let keys = lookups.iter().map(|(_, key)| key.clone()).collect();
+        let stored = self.check_existing_duplicates(keys)?;
+        lookups.sort_by_key(|(position, _)| *position);
+        let mut taken = claimed.clone();
+        let mut duplicates = HashMap::new();
+        for (position, key) in lookups {
+            if let Some(stored_id) = stored.get(&key) {
+                if taken.insert(stored_id.clone()) {
+                    duplicates.insert(position, stored_id.clone());
+                }
+            }
+        }
+        Ok(duplicates)
+    }
+
     /// Rows that match, through another of their texts, a CSV import stored
     /// before activities had a description, by row position.
     ///
@@ -5536,6 +5587,9 @@ impl ActivityService {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
+        // An activity sent with a payee also matches, by the key it would have
+        // without it, one stored before its source sent payees.
+        let mut key_without_payee = None;
         if let Some(key) = explicit_idempotency_key {
             activity.idempotency_key = Some(key);
         } else if let Ok(date) = DateTime::parse_from_rfc3339(&activity.activity_date)
@@ -5545,35 +5599,47 @@ impl ActivityService {
                     .map(|d| Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap_or_default()))
             })
         {
-            let key = compute_idempotency_key(
-                &activity.account_id,
-                &idempotency_activity_type(
-                    &activity.activity_type,
-                    activity.subtype.as_deref(),
-                    activity.source_group_id.as_deref(),
-                ),
-                &date,
-                activity.get_symbol_id(),
-                activity.quantity,
-                activity.unit_price,
-                activity.amount,
-                activity.fee,
-                &activity.currency,
-                activity.source_record_id.as_deref(),
-                idempotency_text(
-                    activity.payee.as_deref(),
+            let key_for = |text| {
+                compute_idempotency_key(
+                    &activity.account_id,
+                    &idempotency_activity_type(
+                        &activity.activity_type,
+                        activity.subtype.as_deref(),
+                        activity.source_group_id.as_deref(),
+                    ),
+                    &date,
+                    activity.get_symbol_id(),
+                    activity.quantity,
+                    activity.unit_price,
+                    activity.amount,
+                    activity.fee,
+                    &activity.currency,
+                    activity.source_record_id.as_deref(),
+                    text,
+                )
+            };
+            let text = idempotency_text(
+                activity.payee.as_deref(),
+                activity.description.as_deref(),
+                activity.notes.as_deref(),
+            );
+            if matches!(text, IdempotencyText::Payee { .. }) {
+                key_without_payee = Some(key_for(idempotency_text(
+                    None,
                     activity.description.as_deref(),
                     activity.notes.as_deref(),
-                ),
-            );
+                )));
+            }
+            let key = key_for(text);
             activity.idempotency_key = Some(key);
         }
 
         if let Some(key) = activity.idempotency_key.as_ref() {
-            let existing = self
-                .activity_repository
-                .check_existing_duplicates(std::slice::from_ref(key))?;
-            if let Some(existing_activity_id) = existing.get(key) {
+            let keys: Vec<String> = std::iter::once(key.clone())
+                .chain(key_without_payee)
+                .collect();
+            let existing = self.activity_repository.check_existing_duplicates(&keys)?;
+            if let Some(existing_activity_id) = keys.iter().find_map(|key| existing.get(key)) {
                 return Err(Self::duplicate_activity_error(Some(existing_activity_id)));
             }
         }
@@ -7032,6 +7098,26 @@ impl ActivityService {
         // activity imported before its source sent IDs.
         other_form_duplicates
             .extend(self.find_duplicates_imported_without_source_ids(rows_with_keys())?);
+        // A row sent with a payee also matches, by its key without it, an
+        // activity stored before its source sent payees.
+        let before_payees = {
+            let claimed: HashSet<String> = existing
+                .values()
+                .chain(other_form_duplicates.values())
+                .cloned()
+                .collect();
+            self.find_duplicates_stored_before_payees(
+                rows_with_keys().filter(|(idx, _, _)| {
+                    keys[*idx].as_deref().is_some_and(|key| {
+                        !existing.contains_key(key)
+                            && !other_form_duplicates.contains_key(idx)
+                            && !batch_dup_sources.contains_key(idx)
+                    })
+                }),
+                &claimed,
+            )?
+        };
+        other_form_duplicates.extend(before_payees);
         // Last, rows that match an import stored before descriptions, through
         // another of their texts. Rows matched above, and batch copies, keep their match.
         let matched = |idx: usize, key: &str| {
@@ -9128,6 +9214,27 @@ impl ActivityServiceTrait for ActivityService {
         // activity imported before its source sent IDs.
         other_form_duplicates
             .extend(self.find_duplicates_imported_without_source_ids(rows_to_check())?);
+        // A row sent with a payee also matches, by its key without it, an
+        // activity stored before its source sent payees, as in the check.
+        let before_payees = {
+            let claimed: HashSet<String> = existing_duplicates
+                .values()
+                .chain(other_form_duplicates.values())
+                .cloned()
+                .collect();
+            self.find_duplicates_stored_before_payees(
+                rows_to_check().filter(|(position, _, _)| {
+                    new_activities[*position]
+                        .idempotency_key
+                        .as_ref()
+                        .is_some_and(|key| !existing_duplicates.contains_key(key))
+                        && !other_form_duplicates.contains_key(position)
+                        && !batch_dup_sources.contains_key(position)
+                }),
+                &claimed,
+            )?
+        };
+        other_form_duplicates.extend(before_payees);
         // Last, rows that match an import stored before descriptions, through
         // another of their texts, in the same order as the check.
         let matched = |position: usize| {
